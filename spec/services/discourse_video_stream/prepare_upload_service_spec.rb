@@ -133,5 +133,27 @@ RSpec.describe DiscourseVideoStream::PrepareUploadService do
       expect(context[:error]).to eq(I18n.t("video_stream.errors.upload_url"))
       expect(context[:status]).to eq(422)
     end
+
+    it "fails when file_size exceeds video_stream_max_file_size" do
+      SiteSetting.video_stream_max_file_size = 5
+      context = described_class.call(params: service_params.merge(file_size: "6000000"))
+
+      expect(context.failure?).to eq(true)
+      expect(context[:error]).to eq(I18n.t("video_stream.errors.file_too_large", max_size_mb: 5))
+    end
+
+    it "fails when file extension is not allowed" do
+      context = described_class.call(params: service_params.merge(file_name: "malicious.exe"))
+
+      expect(context.failure?).to eq(true)
+      expect(context[:status]).to eq(422)
+    end
+
+    it "fails when file_type is non-video" do
+      context = described_class.call(params: service_params.merge(file_type: "text/html"))
+
+      expect(context.failure?).to eq(true)
+      expect(context[:error]).to eq(I18n.t("video_stream.errors.invalid_file_type"))
+    end
   end
 end

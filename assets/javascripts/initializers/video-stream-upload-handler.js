@@ -10,12 +10,16 @@ const BYTES_IN_MEGABYTE = 1_000_000;
  * @param {object} siteSettings
  * @returns {boolean}
  */
-function shouldInterceptUpload(file, siteSettings) {
+function shouldInterceptUpload(file, siteSettings, currentUser) {
   if (!siteSettings.video_stream_enabled) {
     return false;
   }
 
   if (!siteSettings.video_stream_intercept_native_uploads) {
+    return false;
+  }
+
+  if (!currentUser?.can_upload_video_stream) {
     return false;
   }
 
@@ -85,8 +89,10 @@ class VideoStreamUploadPreProcessor extends UploadPreProcessorPlugin {
     super(uppy, opts);
     this.composerModel = opts.composerModel;
     this.siteSettings = opts.siteSettings;
+    this.currentUser = opts.currentUser;
     this.modal = opts.modal;
     this.appEvents = opts.appEvents;
+    this._modalQueue = Promise.resolve();
     this._processFiles = this._processFiles.bind(this);
   }
 
@@ -108,23 +114,34 @@ class VideoStreamUploadPreProcessor extends UploadPreProcessorPlugin {
       const fileObj = file.data || file;
       const isVideo = isMatchingVideo(file, this.siteSettings);
       const shouldIntercept =
-        isVideo && shouldInterceptUpload(fileObj, this.siteSettings);
+        isVideo &&
+        shouldInterceptUpload(fileObj, this.siteSettings, this.currentUser);
 
       if (shouldIntercept) {
-        this.modal.show(VideoUploadModal, {
-          model: {
-            toolbarEvent: {
-              addText: (text) => {
-                const reply = this.composerModel?.reply || "";
-                this.composerModel?.set?.(
-                  "reply",
-                  reply ? `${reply}\n\n${text}` : text
-                );
+        this._modalQueue = this._modalQueue
+          .then(() => {
+            if (
+              this.composerModel?.isDestroyed ||
+              this.composerModel?.isDestroying
+            ) {
+              return;
+            }
+            return this.modal.show(VideoUploadModal, {
+              model: {
+                toolbarEvent: {
+                  addText: (text) => {
+                    const reply = this.composerModel?.reply || "";
+                    this.composerModel?.set?.(
+                      "reply",
+                      reply ? `${reply}\n\n${text}` : text
+                    );
+                  },
+                },
+                preselectedFile: fileObj,
               },
-            },
-            preselectedFile: fileObj,
-          },
-        });
+            });
+          })
+          .catch(() => {});
 
         this._emitComplete(file, true);
         this.appEvents?.trigger?.("composer:cancel-upload", { fileId });
@@ -143,6 +160,7 @@ function initializeVideoUploadHandler(api) {
   const siteSettings = api.container.lookup("service:site-settings");
   const modal = api.container.lookup("service:modal");
   const appEvents = api.container.lookup("service:app-events");
+  const currentUser = api.container.lookup("service:current-user");
 
   if (api.addComposerUploadPreProcessor) {
     api.addComposerUploadPreProcessor(
@@ -151,6 +169,7 @@ function initializeVideoUploadHandler(api) {
         return {
           composerModel,
           siteSettings,
+          currentUser,
           modal,
           appEvents,
         };

@@ -3,7 +3,8 @@
 require "rails_helper"
 
 RSpec.describe DiscourseVideoStream::VideoStreamController do
-  fab!(:user)
+  fab!(:user) { Fabricate(:user, trust_level: TrustLevel[1], refresh_auto_groups: true) }
+  fab!(:tl0_user) { Fabricate(:user, trust_level: TrustLevel[0], refresh_auto_groups: true) }
 
   before do
     SiteSetting.video_stream_enabled = true
@@ -142,6 +143,52 @@ RSpec.describe DiscourseVideoStream::VideoStreamController do
 
       expect(response.status).to eq(422)
       expect(response.parsed_body["errors"].first).to eq("cannot prepare")
+    end
+
+    it "forbids TL0 users when video_stream_allowed_groups excludes TL0" do
+      sign_in(tl0_user)
+      post "/video-stream/prepare-upload.json",
+           params: {
+             file_name: "sample.mp4",
+             file_size: 1024,
+             file_type: "video/mp4",
+           }
+
+      expect(response.status).to eq(403)
+    end
+
+    it "forbids silenced users" do
+      user.update!(silenced_till: 1.day.from_now)
+      sign_in(user)
+      post "/video-stream/prepare-upload.json",
+           params: {
+             file_name: "sample.mp4",
+             file_size: 1024,
+             file_type: "video/mp4",
+           }
+
+      expect(response.status).to eq(403)
+    end
+
+    it "enforces rate limiting on upload preparation" do
+      RateLimiter.enable
+      SiteSetting.video_stream_max_uploads_per_minute = 1
+      context = Service::Base::Context.new(upload_details: { provider: "cloudflare", endpoint: "/video-stream/upload-url.json" })
+      allow(DiscourseVideoStream::PrepareUploadService).to receive(:call).and_return(context)
+
+      sign_in(user)
+      post "/video-stream/prepare-upload.json",
+           params: { file_name: "sample.mp4", file_size: 1024, file_type: "video/mp4" }
+      expect(response.status).to eq(200)
+
+      post "/video-stream/prepare-upload.json",
+           params: { file_name: "sample.mp4", file_size: 1024, file_type: "video/mp4" }
+      expect(response.status).to eq(429)
+    ensure
+      RateLimiter.new(user, "video-stream-uploads-per-minute", 1, 1.minute).clear!
+      RateLimiter.new(user, "video-stream-uploads-per-day", 30, 1.day).clear!
+      RateLimiter.disable
+      RateLimiter.clear_all_global!
     end
   end
 end

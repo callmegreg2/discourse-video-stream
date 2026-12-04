@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "base64"
+require "erb"
 require "openssl"
 
 module DiscourseVideoStream
@@ -12,6 +13,7 @@ module DiscourseVideoStream
     BUNNY_API_HOST = "https://video.bunnycdn.com"
     DEFAULT_MAX_DURATION_SECONDS = 300
     DEFAULT_TUS_VERSION = "1.0.0"
+    ALLOWED_CLIENT_METADATA_KEYS = %w[name filename filetype].freeze
 
     # @!method self.call(upload_length:, upload_metadata:, upload_defer_length:, tus_resumable:, creator_id:)
     #   @return [Service::Base::Context]
@@ -23,12 +25,16 @@ module DiscourseVideoStream
       attribute :tus_resumable, :string, default: DEFAULT_TUS_VERSION
       attribute :creator_id, :integer
 
-      validate :length_or_deferred_length_present
+      validate :length_valid_and_not_deferred
 
       private
 
-      def length_or_deferred_length_present
-        errors.add(:upload_length, :blank) if upload_length.blank? && upload_defer_length.blank?
+      def length_valid_and_not_deferred
+        if upload_defer_length.present?
+          errors.add(:upload_length, :invalid)
+        elsif upload_length.blank?
+          errors.add(:upload_length, :blank)
+        end
       end
     end
 
@@ -50,16 +56,18 @@ module DiscourseVideoStream
     end
 
     def fetch_cloudflare_upload_details(params)
-      account_id = SiteSetting.video_stream_account_id.presence
-      api_token = SiteSetting.video_stream_api_token.presence
+      account_id = SiteSetting.video_stream_account_id.to_s.strip.presence
+      api_token = SiteSetting.video_stream_api_token.to_s.strip.presence
 
       if account_id.blank? || api_token.blank?
         context.fail!(error: I18n.t("video_stream.errors.misconfigured"), status: 422)
       end
 
+      validate_tus_upload!(params)
+
       response =
         Faraday.post(
-          CF_API_PATH % { account_id: account_id },
+          CF_API_PATH % { account_id: ERB::Util.url_encode(account_id) },
           nil,
           request_headers(api_token, params),
         ) do |req|
@@ -85,7 +93,7 @@ module DiscourseVideoStream
       {
         upload_url: upload_url,
         stream_media_id: stream_media_id,
-        tus_resumable: response.headers["tus-resumable"].presence || params.tus_resumable,
+        tus_resumable: response.headers["tus-resumable"].presence || sanitize_tus_version(params.tus_resumable),
       }
     rescue JSON::ParserError, Faraday::Error => error
       log_exception(error)
@@ -93,19 +101,21 @@ module DiscourseVideoStream
     end
 
     def fetch_bunny_upload_details(params)
-      library_id = SiteSetting.video_stream_bunny_library_id.presence
-      api_key = SiteSetting.video_stream_bunny_api_key.presence
+      library_id = SiteSetting.video_stream_bunny_library_id.to_s.strip.presence
+      api_key = SiteSetting.video_stream_bunny_api_key.to_s.strip.presence
 
       if library_id.blank? || api_key.blank?
         context.fail!(error: I18n.t("video_stream.errors.misconfigured"), status: 422)
       end
+
+      validate_tus_upload!(params)
 
       metadata = parse_metadata(params.upload_metadata)
       title = extract_video_title(metadata)
 
       create_response =
         Faraday.post(
-          "#{BUNNY_API_HOST}/library/#{library_id}/videos",
+          "#{BUNNY_API_HOST}/library/#{ERB::Util.url_encode(library_id)}/videos",
           { title: title }.to_json,
           {
             "AccessKey" => api_key,
@@ -139,7 +149,7 @@ module DiscourseVideoStream
       {
         upload_url: "#{BUNNY_API_HOST}/tusupload",
         stream_media_id: video_id,
-        tus_resumable: params.tus_resumable.presence || DEFAULT_TUS_VERSION,
+        tus_resumable: sanitize_tus_version(params.tus_resumable),
         extra_headers: {
           "AuthorizationSignature" => signature,
           "AuthorizationExpire" => expires.to_s,
@@ -152,18 +162,39 @@ module DiscourseVideoStream
       context.fail!(error: I18n.t("video_stream.errors.upload_url"), status: 422)
     end
 
+    def validate_tus_upload!(params)
+      size_error = UploadValidator.validate_size(params.upload_length)
+      context.fail!(error: size_error, status: 422) if size_error.present?
+
+      metadata = parse_metadata(params.upload_metadata)
+      decoded_filename = decode_metadata_value(metadata["name"] || metadata["filename"])
+      ext_error = UploadValidator.validate_extension(decoded_filename, required: false)
+      context.fail!(error: ext_error, status: 422) if ext_error.present?
+
+      decoded_filetype = decode_metadata_value(metadata["filetype"])
+      type_error = UploadValidator.validate_content_type(decoded_filetype)
+      context.fail!(error: type_error, status: 422) if type_error.present?
+    end
+
+    def decode_metadata_value(encoded)
+      return nil if encoded.blank?
+
+      Base64.strict_decode64(encoded).to_s.gsub(/[\x00-\x1f]/, "").strip
+    rescue ArgumentError
+      encoded.to_s.gsub(/[\x00-\x1f]/, "").strip
+    end
+
+    def sanitize_tus_version(version)
+      v = version.to_s.strip
+      v.match?(/\A[0-9.]+\z/) ? v : DEFAULT_TUS_VERSION
+    end
+
     def extract_video_title(metadata)
       if SiteSetting.video_stream_keep_original_name
         encoded_name = metadata["name"] || metadata["filename"]
         if encoded_name.present?
-          begin
-            decoded = Base64.strict_decode64(encoded_name)
-            sanitized = decoded.to_s.gsub(/[\x00-\x1f]/, "").strip
-            return sanitized.truncate(255) if sanitized.present?
-          rescue ArgumentError
-            sanitized = encoded_name.to_s.gsub(/[\x00-\x1f]/, "").strip
-            return sanitized.truncate(255) if sanitized.present?
-          end
+          sanitized = decode_metadata_value(encoded_name)
+          return sanitized.truncate(255) if sanitized.present?
         end
       end
 
@@ -173,30 +204,34 @@ module DiscourseVideoStream
     def request_headers(api_token, params)
       headers = {
         "Authorization" => "Bearer #{api_token}",
-        "Tus-Resumable" => params.tus_resumable.presence || DEFAULT_TUS_VERSION,
+        "Tus-Resumable" => sanitize_tus_version(params.tus_resumable),
         "Upload-Metadata" => build_upload_metadata(params.upload_metadata),
+        "Upload-Length" => params.upload_length.to_s.strip,
       }
 
-      headers["Upload-Length"] = params.upload_length if params.upload_length.present?
-      headers[
-        "Upload-Defer-Length"
-      ] = params.upload_defer_length if params.upload_defer_length.present?
       headers["Upload-Creator"] = params.creator_id.to_s if params.creator_id.present?
 
       headers
     end
 
     def build_upload_metadata(raw_metadata)
-      metadata = parse_metadata(raw_metadata)
+      parsed = parse_metadata(raw_metadata)
+      metadata = parsed.slice(*ALLOWED_CLIENT_METADATA_KEYS)
 
-      unless metadata.key?("maxDurationSeconds")
-        max_duration = SiteSetting.video_stream_max_duration.presence || DEFAULT_MAX_DURATION_SECONDS
-        metadata["maxDurationSeconds"] = Base64.strict_encode64(max_duration.to_s)
+      unless SiteSetting.video_stream_keep_original_name
+        metadata.delete("name")
+        metadata.delete("filename")
       end
 
       if SiteSetting.video_stream_keep_original_name && metadata.key?("filename") && !metadata.key?("name")
         metadata["name"] = metadata["filename"]
       end
+
+      max_duration =
+        [SiteSetting.video_stream_max_duration.to_i, 1].max if SiteSetting.video_stream_max_duration.present?
+      max_duration ||= DEFAULT_MAX_DURATION_SECONDS
+      # Always enforce server maxDurationSeconds; ignore any client-supplied override
+      metadata["maxDurationSeconds"] = Base64.strict_encode64(max_duration.to_s)
 
       metadata.map { |key, value| value.present? ? "#{key} #{value}" : key }.join(",")
     end

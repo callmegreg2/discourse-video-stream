@@ -92,7 +92,38 @@ plugins:
   video_stream_enable_live_streams:
     default: false
     client: true
+  video_stream_allowed_groups:
+    type: group_list
+    list_type: compact
+    allow_any: false
+    refresh: true
+    default: "1|2|11"
+    mandatory_values: "1|2"
+    disallowed_groups: "4"
+    client: false
+  video_stream_live_stream_allowed_groups:
+    type: group_list
+    list_type: compact
+    allow_any: false
+    refresh: true
+    default: "1|2"
+    mandatory_values: "1|2"
+    disallowed_groups: "4"
+    client: false
+  video_stream_max_uploads_per_minute:
+    default: 5
+    client: false
+    min: 1
+    max: 100
+  video_stream_max_uploads_per_day:
+    default: 30
+    client: false
+    min: 1
+    max: 1000
   video_stream_delete_on_post_delete:
+    default: true
+    client: false
+  video_stream_clean_abandoned_uploads:
     default: true
     client: false
   video_stream_delete_grace_period_hours:

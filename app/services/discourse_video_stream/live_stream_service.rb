@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "erb"
+
 module DiscourseVideoStream
   class LiveStreamService
     include ::Service::Base
@@ -32,14 +34,14 @@ module DiscourseVideoStream
     end
 
     def fetch_cloudflare_live_input(params)
-      account_id = SiteSetting.video_stream_account_id.presence
-      api_token = SiteSetting.video_stream_api_token.presence
+      account_id = SiteSetting.video_stream_account_id.to_s.strip.presence
+      api_token = SiteSetting.video_stream_api_token.to_s.strip.presence
 
       if account_id.blank? || api_token.blank?
         context.fail!(error: I18n.t("video_stream.errors.misconfigured"), status: 422)
       end
 
-      url = CF_LIVE_INPUT_PATH % { account_id: account_id }
+      url = CF_LIVE_INPUT_PATH % { account_id: ERB::Util.url_encode(account_id) }
       clean_name = sanitize_name(params.name)
       payload = { meta: { name: clean_name }, recording: { mode: "automatic" } }
 
@@ -79,14 +81,14 @@ module DiscourseVideoStream
     end
 
     def fetch_bunny_live_input(params)
-      library_id = SiteSetting.video_stream_bunny_library_id.presence
-      api_key = SiteSetting.video_stream_bunny_api_key.presence
+      library_id = SiteSetting.video_stream_bunny_library_id.to_s.strip.presence
+      api_key = SiteSetting.video_stream_bunny_api_key.to_s.strip.presence
 
       if library_id.blank? || api_key.blank?
         context.fail!(error: I18n.t("video_stream.errors.misconfigured"), status: 422)
       end
 
-      url = BUNNY_LIVE_PATH % { library_id: library_id }
+      url = BUNNY_LIVE_PATH % { library_id: ERB::Util.url_encode(library_id) }
       clean_name = sanitize_name(params.name)
       payload = { title: clean_name }
 

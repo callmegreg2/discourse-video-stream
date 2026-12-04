@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.0.19] - 2026-12-04
+
+### Security
+- **Live Stream & Upload Group Gating**: Added `video_stream_allowed_groups` (default: Staff & Trust Level 1+, `1|2|11`) and `video_stream_live_stream_allowed_groups` (default: Staff only, `1|2`), enforced via `Guardian` (`can_upload_video_stream?`, `can_create_video_live_stream?`) and exposed safely on `CurrentUserSerializer` so silenced/suspended users and unauthorized trust levels cannot bypass restrictions or create live streams.
+- **Server-Side Upload Rate Limiting & Quotas**: Added Discourse `RateLimiter` enforcement on `/video-stream/upload-url`, `/video-stream/prepare-upload` (configurable `video_stream_max_uploads_per_minute` default `5`, `video_stream_max_uploads_per_day` default `30`), and `/video-stream/create-live-stream` (`5`/hour, `20`/day).
+- **Server-Side Size, Extension, File Type & Duration Enforcement**: Added [`DiscourseVideoStream::UploadValidator`](file:///C:/Users/Administrator/.gemini/antigravity/scratch/discourse-video-stream/app/services/discourse_video_stream/upload_validator.rb) to reject `Upload-Defer-Length`, enforce `video_stream_max_file_size` and `video_stream_allowed_extensions` server-side across both TUS and Bunny prepare endpoints, and reject non-video MIME types.
+- **Cloudflare Metadata Hardening**: Unconditionally overwrote `maxDurationSeconds` on the server and whitelisted allowed incoming `Upload-Metadata` keys (`name`, `filename`, `filetype`), preventing clients from bypassing duration limits or injecting arbitrary Cloudflare stream directives.
+- **Credential Whitespace Sanitization**: Standardized credential whitespace trimming and URL-encoding across `VideoUploadService`, `PrepareUploadService`, and `LiveStreamService`.
+
+### Added
+- **Abandoned Upload & Edit-Removal Cleanup**: Extended `DeletedVideoTracker` and `CleanUpDeletedStreamVideos` (`video_stream_clean_abandoned_uploads`, default `true`) to clean up unposted abandoned uploads and videos edited out of posts after the grace period, while sparing videos actively referenced in posts or saved Discourse drafts.
+- **Sequential Multi-File Upload Queue**: Queued multiple simultaneously dropped large videos in `VideoStreamUploadPreProcessor` so later files wait for the active upload modal instead of cancelling earlier uploads.
+
+---
+
 ## [0.0.18] - 2026-11-27
 
 ### Fixed

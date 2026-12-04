@@ -23,10 +23,18 @@ module DiscourseVideoStream
       normalized_provider = normalize_provider(provider)
       return if normalized_provider.blank?
 
+      key = "#{VIDEO_META_PREFIX}#{video_id}"
+      existing = PluginStore.get(DiscourseVideoStream::PLUGIN_NAME, key)
+
       PluginStore.set(
         DiscourseVideoStream::PLUGIN_NAME,
-        "#{VIDEO_META_PREFIX}#{video_id}",
-        { provider: normalized_provider, created_at: Time.current.iso8601 },
+        key,
+        {
+          provider: normalized_provider,
+          created_at: existing&.dig("created_at").presence || Time.current.iso8601,
+          attached: existing&.dig("attached") == true,
+          attempts: existing&.dig("attempts").to_i,
+        },
       )
     rescue StandardError => error
       Rails.logger.warn(
@@ -111,6 +119,7 @@ module DiscourseVideoStream
 
       videos = extract_videos_from_post(post, include_cached: false)
       save_post_videos(post.id, videos)
+      mark_videos_attached(videos)
       videos.each_key { |video_id| cancel_deletion(video_id) }
     end
 
@@ -118,9 +127,24 @@ module DiscourseVideoStream
       return if post.blank?
       return if revisor&.opts&.dig(:deleting_post) || post.user_deleted?
 
+      previous = cached_post_videos(post.id)
       videos = extract_videos_from_post(post, include_cached: false)
       save_post_videos(post.id, videos)
+      mark_videos_attached(videos)
       videos.each_key { |video_id| cancel_deletion(video_id) }
+
+      if SiteSetting.video_stream_delete_on_post_delete
+        previous.each do |video_id, prev_provider|
+          next if videos.key?(video_id)
+
+          schedule_deletion(
+            video_id: video_id,
+            provider: prev_provider || provider_for(video_id),
+            post_id: post.id,
+            topic_id: post.topic_id,
+          )
+        end
+      end
     end
 
     def self.on_post_destroyed(post, opts = {})
@@ -147,6 +171,7 @@ module DiscourseVideoStream
 
       videos = extract_videos_from_post(post, include_cached: true)
       save_post_videos(post.id, videos)
+      mark_videos_attached(videos)
       videos.each_key { |video_id| cancel_deletion(video_id) }
     end
 
@@ -235,10 +260,21 @@ module DiscourseVideoStream
       false
     end
 
+    def self.video_referenced_in_draft?(video_id)
+      return false if video_id.blank? || !video_id.to_s.match?(VALID_VIDEO_ID)
+
+      pattern = "%#{ActiveRecord::Base.sanitize_sql_like(video_id)}%"
+      Draft.where("data ILIKE ?", pattern).limit(1).exists?
+    end
+
     def self.cleanup_expired_deletions!
       return unless SiteSetting.video_stream_enabled
-      return unless SiteSetting.video_stream_delete_on_post_delete
 
+      cleanup_pending_deletions! if SiteSetting.video_stream_delete_on_post_delete
+      cleanup_abandoned_uploads! if SiteSetting.video_stream_clean_abandoned_uploads
+    end
+
+    def self.cleanup_pending_deletions!
       grace_hours = [SiteSetting.video_stream_delete_grace_period_hours.to_i, 0].max
       cutoff = grace_hours.hours.ago
       pending_pattern = "#{ActiveRecord::Base.sanitize_sql_like(PENDING_PREFIX)}%"
@@ -274,6 +310,13 @@ module DiscourseVideoStream
             next
           end
 
+          if !is_permanent && video_referenced_in_draft?(video_id)
+            Rails.logger.info(
+              "[VideoStream] Deferring deletion of #{video_id}: referenced in an active draft.",
+            )
+            next
+          end
+
           result =
             VideoDeletionService.call(
               params: {
@@ -302,6 +345,99 @@ module DiscourseVideoStream
           end
         end
     end
+
+    def self.cleanup_abandoned_uploads!
+      abandon_hours = [SiteSetting.video_stream_delete_grace_period_hours.to_i, 1].max
+      cutoff = abandon_hours.hours.ago
+      meta_pattern = "#{ActiveRecord::Base.sanitize_sql_like(VIDEO_META_PREFIX)}%"
+
+      PluginStoreRow
+        .where(plugin_name: DiscourseVideoStream::PLUGIN_NAME)
+        .where("plugin_store_rows.key LIKE ?", meta_pattern)
+        .find_each do |row|
+          meta = parse_row_value(row)
+          next if meta.blank?
+          next if meta["attached"] == true
+
+          video_id = row.key.delete_prefix(VIDEO_META_PREFIX)
+          created_at = parse_time(meta["created_at"])
+
+          if video_id.blank? || created_at.nil?
+            row.destroy!
+            next
+          end
+
+          next if created_at > cutoff
+          next if PluginStore.get(DiscourseVideoStream::PLUGIN_NAME, "#{PENDING_PREFIX}#{video_id}").present?
+
+          if video_referenced_in_active_post?(video_id)
+            meta["attached"] = true
+            PluginStore.set(DiscourseVideoStream::PLUGIN_NAME, row.key, meta)
+            next
+          end
+
+          next if video_referenced_in_draft?(video_id)
+
+          result =
+            VideoDeletionService.call(
+              params: {
+                video_id: video_id,
+                provider: meta["provider"],
+              },
+            )
+
+          if result.success?
+            Rails.logger.info(
+              "[VideoStream] Deleted abandoned #{result.dig(:deletion_result, :provider)} video #{video_id}.",
+            )
+            PluginStore.remove(DiscourseVideoStream::PLUGIN_NAME, row.key)
+          else
+            attempts = meta["attempts"].to_i + 1
+            if attempts >= MAX_DELETE_ATTEMPTS
+              Rails.logger.error(
+                "[VideoStream] Giving up deleting abandoned video #{video_id} after #{attempts} attempts: #{result[:error]}",
+              )
+              PluginStore.remove(DiscourseVideoStream::PLUGIN_NAME, row.key)
+            else
+              meta["attempts"] = attempts
+              PluginStore.set(DiscourseVideoStream::PLUGIN_NAME, row.key, meta)
+            end
+          end
+        end
+    end
+
+    def self.cached_post_videos(post_id)
+      return {} if post_id.blank?
+
+      cached = PluginStore.get(DiscourseVideoStream::PLUGIN_NAME, "#{POST_VIDEOS_PREFIX}#{post_id}")
+      return {} unless cached.is_a?(Array)
+
+      cached.each_with_object({}) do |entry, result|
+        next unless entry.is_a?(Hash)
+
+        vid = entry["video_id"]
+        next if vid.blank? || !vid.match?(VALID_VIDEO_ID)
+
+        result[vid] ||= normalize_provider(entry["provider"])
+      end
+    end
+    private_class_method :cached_post_videos
+
+    def self.mark_videos_attached(videos)
+      return if videos.blank?
+
+      videos.each do |video_id, provider|
+        key = "#{VIDEO_META_PREFIX}#{video_id}"
+        meta = PluginStore.get(DiscourseVideoStream::PLUGIN_NAME, key)
+        next unless meta.is_a?(Hash)
+        next if meta["attached"] == true
+
+        meta["attached"] = true
+        meta["provider"] ||= provider if provider.present?
+        PluginStore.set(DiscourseVideoStream::PLUGIN_NAME, key, meta)
+      end
+    end
+    private_class_method :mark_videos_attached
 
     def self.save_post_videos(post_id, videos)
       return if post_id.blank?

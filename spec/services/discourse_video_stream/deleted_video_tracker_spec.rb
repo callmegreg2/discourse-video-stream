@@ -191,5 +191,64 @@ RSpec.describe DiscourseVideoStream::DeletedVideoTracker do
       described_class.cleanup_expired_deletions!
       expect(delete_stub).to have_been_requested
     end
+
+    it "schedules deletion when a video is removed during post edit" do
+      video_id = "5d5bc37ffcf54c9b82e996823bffbb84"
+      post =
+        Fabricate(
+          :post,
+          user: user,
+          raw: "[video-stream id=\"#{video_id}\"][/video-stream]",
+        )
+      described_class.on_post_created(post)
+
+      post.revise(admin, { raw: "Removed the video from this post" })
+
+      delete_stub =
+        stub_request(
+          :delete,
+          "https://api.cloudflare.com/client/v4/accounts/cf-acc/stream/#{video_id}",
+        ).to_return(status: 200, body: { success: true }.to_json)
+
+      freeze_time(49.hours.from_now) do
+        described_class.cleanup_expired_deletions!
+      end
+
+      expect(delete_stub).to have_been_requested
+    end
+
+    it "deletes abandoned unposted uploads after grace period unless referenced in a draft" do
+      SiteSetting.video_stream_clean_abandoned_uploads = true
+      abandoned_id = "5d5bc37ffcf54c9b82e996823bffbb85"
+      draft_id = "5d5bc37ffcf54c9b82e996823bffbb86"
+
+      described_class.record_upload(video_id: abandoned_id, provider: "cloudflare")
+      described_class.record_upload(video_id: draft_id, provider: "cloudflare")
+      Draft.set(
+        user,
+        "new_topic",
+        0,
+        { reply: "[video-stream id=\"#{draft_id}\"][/video-stream]" }.to_json,
+      )
+
+      abandoned_stub =
+        stub_request(
+          :delete,
+          "https://api.cloudflare.com/client/v4/accounts/cf-acc/stream/#{abandoned_id}",
+        ).to_return(status: 200, body: { success: true }.to_json)
+
+      draft_stub =
+        stub_request(
+          :delete,
+          "https://api.cloudflare.com/client/v4/accounts/cf-acc/stream/#{draft_id}",
+        ).to_return(status: 200, body: { success: true }.to_json)
+
+      freeze_time(49.hours.from_now) do
+        described_class.cleanup_expired_deletions!
+      end
+
+      expect(abandoned_stub).to have_been_requested
+      expect(draft_stub).not_to have_been_requested
+    end
   end
 end

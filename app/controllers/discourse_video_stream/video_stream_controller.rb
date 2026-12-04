@@ -9,8 +9,13 @@ module DiscourseVideoStream
     before_action :ensure_logged_in
     before_action :ensure_feature_enabled
     before_action :ensure_can_upload_to_stream
+    before_action :ensure_can_create_live_stream, only: [:create_live_stream]
+
+    LIVE_INPUTS_PER_HOUR = 5
+    LIVE_INPUTS_PER_DAY = 20
 
     def create_live_stream
+      apply_live_stream_rate_limits!
       context = LiveStreamService.call(params: { name: params[:name] })
 
       if context.failure?
@@ -25,6 +30,7 @@ module DiscourseVideoStream
     end
 
     def prepare_upload
+      apply_upload_rate_limits!
       context = PrepareUploadService.call(params: prepare_upload_params)
 
       if context.failure?
@@ -39,6 +45,7 @@ module DiscourseVideoStream
     end
 
     def upload_url
+      apply_upload_rate_limits!
       context = VideoUploadService.call(params: upload_request_headers)
 
       if context.failure?
@@ -79,7 +86,41 @@ module DiscourseVideoStream
     end
 
     def ensure_can_upload_to_stream
-      raise Discourse::InvalidAccess unless guardian.can_upload_external?
+      raise Discourse::InvalidAccess unless guardian.can_upload_video_stream?
+    end
+
+    def ensure_can_create_live_stream
+      raise Discourse::InvalidAccess unless guardian.can_create_video_live_stream?
+    end
+
+    def apply_upload_rate_limits!
+      RateLimiter.new(
+        current_user,
+        "video-stream-uploads-per-minute",
+        [SiteSetting.video_stream_max_uploads_per_minute.to_i, 1].max,
+        1.minute,
+      ).performed!
+      RateLimiter.new(
+        current_user,
+        "video-stream-uploads-per-day",
+        [SiteSetting.video_stream_max_uploads_per_day.to_i, 1].max,
+        1.day,
+      ).performed!
+    end
+
+    def apply_live_stream_rate_limits!
+      RateLimiter.new(
+        current_user,
+        "video-stream-live-inputs-per-hour",
+        LIVE_INPUTS_PER_HOUR,
+        1.hour,
+      ).performed!
+      RateLimiter.new(
+        current_user,
+        "video-stream-live-inputs-per-day",
+        LIVE_INPUTS_PER_DAY,
+        1.day,
+      ).performed!
     end
 
     def set_tus_response_headers(upload_details)

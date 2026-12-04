@@ -21,6 +21,7 @@ function isProviderConfigured(siteSettings) {
 function initializeVideoUploader(api) {
   const modal = api.container.lookup("service:modal");
   const siteSettings = api.container.lookup("service:site-settings");
+  const currentUser = api.container.lookup("service:current-user");
 
   api.addComposerToolbarPopupMenuOption({
     icon: "video",
@@ -32,7 +33,9 @@ function initializeVideoUploader(api) {
         },
       });
     },
-    condition: () => isProviderConfigured(siteSettings),
+    condition: () =>
+      isProviderConfigured(siteSettings) &&
+      Boolean(currentUser?.can_upload_video_stream),
   });
 
   api.addComposerToolbarPopupMenuOption({
@@ -48,7 +51,8 @@ function initializeVideoUploader(api) {
     condition: () => {
       return (
         isProviderConfigured(siteSettings) &&
-        siteSettings.video_stream_enable_live_streams
+        siteSettings.video_stream_enable_live_streams &&
+        Boolean(currentUser?.can_create_video_live_stream)
       );
     },
   });

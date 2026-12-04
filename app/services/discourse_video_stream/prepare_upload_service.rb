@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "erb"
 require "openssl"
 
 module DiscourseVideoStream
@@ -33,12 +34,14 @@ module DiscourseVideoStream
     end
 
     def fetch_cloudflare_upload_details(params)
-      account_id = SiteSetting.video_stream_account_id.presence
-      api_token = SiteSetting.video_stream_api_token.presence
+      account_id = SiteSetting.video_stream_account_id.to_s.strip.presence
+      api_token = SiteSetting.video_stream_api_token.to_s.strip.presence
 
       if account_id.blank? || api_token.blank?
         context.fail!(error: I18n.t("video_stream.errors.misconfigured"), status: 422)
       end
+
+      validate_prepare_params!(params)
 
       {
         provider: "cloudflare",
@@ -47,18 +50,20 @@ module DiscourseVideoStream
     end
 
     def fetch_bunny_upload_details(params)
-      library_id = SiteSetting.video_stream_bunny_library_id.presence
-      api_key = SiteSetting.video_stream_bunny_api_key.presence
+      library_id = SiteSetting.video_stream_bunny_library_id.to_s.strip.presence
+      api_key = SiteSetting.video_stream_bunny_api_key.to_s.strip.presence
 
       if library_id.blank? || api_key.blank?
         context.fail!(error: I18n.t("video_stream.errors.misconfigured"), status: 422)
       end
 
+      validate_prepare_params!(params)
+
       title = extract_video_title(params.file_name)
 
       create_response =
         Faraday.post(
-          "#{BUNNY_API_HOST}/library/#{library_id}/videos",
+          "#{BUNNY_API_HOST}/library/#{ERB::Util.url_encode(library_id)}/videos",
           { title: title }.to_json,
           {
             "AccessKey" => api_key,
@@ -103,6 +108,17 @@ module DiscourseVideoStream
     rescue JSON::ParserError, Faraday::Error => error
       log_exception(error)
       context.fail!(error: I18n.t("video_stream.errors.upload_url"), status: 422)
+    end
+
+    def validate_prepare_params!(params)
+      size_error = UploadValidator.validate_size(params.file_size)
+      context.fail!(error: size_error, status: 422) if size_error.present?
+
+      ext_error = UploadValidator.validate_extension(params.file_name, required: true)
+      context.fail!(error: ext_error, status: 422) if ext_error.present?
+
+      type_error = UploadValidator.validate_content_type(params.file_type)
+      context.fail!(error: type_error, status: 422) if type_error.present?
     end
 
     def extract_video_title(file_name)

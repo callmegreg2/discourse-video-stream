@@ -3,10 +3,13 @@
 require "rails_helper"
 
 RSpec.describe DiscourseVideoStream::VideoStreamController do
-  fab!(:user)
+  fab!(:admin)
+  fab!(:user) { Fabricate(:user, trust_level: TrustLevel[1], refresh_auto_groups: true) }
+  fab!(:tl0_user) { Fabricate(:user, trust_level: TrustLevel[0], refresh_auto_groups: true) }
 
   before do
     SiteSetting.video_stream_enabled = true
+    SiteSetting.video_stream_enable_live_streams = true
     SiteSetting.video_stream_account_id = "test_account"
     SiteSetting.video_stream_api_token = "test_token"
   end
@@ -25,9 +28,9 @@ RSpec.describe DiscourseVideoStream::VideoStreamController do
       }
     end
 
-    context "when user is logged in and feature is enabled" do
+    context "when staff is logged in and feature is enabled" do
       before do
-        sign_in(user)
+        sign_in(admin)
         stub_request(
           :post,
           "https://api.cloudflare.com/client/v4/accounts/test_account/stream/live_inputs",
@@ -45,6 +48,24 @@ RSpec.describe DiscourseVideoStream::VideoStreamController do
       end
     end
 
+    context "when regular user not in live stream allowed groups attempts creation" do
+      it "returns 403 Forbidden" do
+        sign_in(user)
+        post "/video-stream/create-live-stream.json", params: { name: "Test Stream" }
+        expect(response.status).to eq(403)
+      end
+    end
+
+    context "when live streams setting is disabled" do
+      before { SiteSetting.video_stream_enable_live_streams = false }
+
+      it "returns 403 Forbidden even for admin" do
+        sign_in(admin)
+        post "/video-stream/create-live-stream.json", params: { name: "Test Stream" }
+        expect(response.status).to eq(403)
+      end
+    end
+
     context "when user is not logged in" do
       it "returns 403 Forbidden" do
         post "/video-stream/create-live-stream.json", params: { name: "Test Stream" }
@@ -56,7 +77,7 @@ RSpec.describe DiscourseVideoStream::VideoStreamController do
       before { SiteSetting.video_stream_enabled = false }
 
       it "returns 404 Not Found" do
-        sign_in(user)
+        sign_in(admin)
         post "/video-stream/create-live-stream.json", params: { name: "Test Stream" }
         expect(response.status).to eq(404)
       end
@@ -64,7 +85,7 @@ RSpec.describe DiscourseVideoStream::VideoStreamController do
 
     context "when Cloudflare API fails" do
       before do
-        sign_in(user)
+        sign_in(admin)
         stub_request(
           :post,
           "https://api.cloudflare.com/client/v4/accounts/test_account/stream/live_inputs",

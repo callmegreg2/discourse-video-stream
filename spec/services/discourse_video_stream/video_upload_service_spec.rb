@@ -150,5 +150,72 @@ RSpec.describe DiscourseVideoStream::VideoUploadService do
         )
       end
     end
+
+    context "with quota and metadata hardening" do
+      it "rejects Upload-Defer-Length" do
+        context =
+          described_class.call(
+            params: service_params.merge(upload_length: nil, upload_defer_length: "1"),
+          )
+
+        expect(context.failure?).to eq(true)
+      end
+
+      it "rejects files exceeding video_stream_max_file_size" do
+        SiteSetting.video_stream_max_file_size = 5
+        context =
+          described_class.call(
+            params: service_params.merge(upload_length: "6000000"),
+          )
+
+        expect(context.failure?).to eq(true)
+        expect(context[:error]).to eq(
+          I18n.t("video_stream.errors.file_too_large", max_size_mb: 5),
+        )
+      end
+
+      it "rejects disallowed file extensions in metadata" do
+        bad_name = Base64.strict_encode64("payload.html")
+        context =
+          described_class.call(
+            params: service_params.merge(upload_metadata: "name #{bad_name}"),
+          )
+
+        expect(context.failure?).to eq(true)
+        expect(context[:status]).to eq(422)
+      end
+
+      it "overwrites client-supplied maxDurationSeconds and strips disallowed metadata keys" do
+        SiteSetting.video_stream_max_duration = 300
+        SiteSetting.video_stream_keep_original_name = false
+
+        headers = {
+          "Location" => "https://upload.videodelivery.net/tus/abc123",
+          "stream-media-id" => "abc123",
+          "tus-resumable" => "1.0.0",
+        }
+        response = instance_double(Faraday::Response, status: 201, body: nil, headers: headers)
+        allow(Faraday).to receive(:post).and_return(response)
+
+        client_duration = Base64.strict_encode64("99999")
+        server_duration = Base64.strict_encode64("300")
+        raw_meta = "name ZmlsZS5tcDQ=,maxDurationSeconds #{client_duration},requiresignedurls dHJ1ZQ=="
+
+        context = described_class.call(params: service_params.merge(upload_metadata: raw_meta))
+
+        expect(context.success?).to eq(true)
+        expect(Faraday).to have_received(:post).with(
+          format(described_class::CF_API_PATH, account_id: account_id),
+          nil,
+          satisfy do |req_headers|
+            sent_meta = req_headers["Upload-Metadata"]
+            sent_meta.include?("maxDurationSeconds #{server_duration}") &&
+              !sent_meta.include?(client_duration) &&
+              !sent_meta.include?("requiresignedurls") &&
+              !sent_meta.include?("name ZmlsZS5tcDQ=")
+          end,
+        )
+      end
+    end
   end
 end
